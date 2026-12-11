@@ -275,6 +275,18 @@ WEBHOOK_SECRET = os.getenv('WEBHOOK_SECRET', _read_local_env_value('WEBHOOK_SECR
 # so suites don't trip over the shared in-memory counter.
 API_RATE_LIMIT_PER_MINUTE = 0 if TESTING else int(os.getenv('API_RATE_LIMIT_PER_MINUTE', '100'))
 
+# Off in tests by default: CI runs with DEBUG=True.
+TENANT_QUERY_VALIDATION_ENABLED = os.getenv(
+    'TENANT_QUERY_VALIDATION_ENABLED',
+    'true' if DEBUG and not TESTING else 'false',
+).lower() in ('true', '1', 'yes')
+# users_user: auth lookups are global, with no tenant context yet.
+TENANT_QUERY_VALIDATOR_EXEMPT_TABLES = [
+    table.strip()
+    for table in os.getenv('TENANT_QUERY_VALIDATOR_EXEMPT_TABLES', 'users_user').split(',')
+    if table.strip()
+]
+
 # Reply detection toggle (used by Gmail polling task)
 ENABLE_AUTO_REPLY_DETECTION = os.getenv(
     'ENABLE_AUTO_REPLY_DETECTION',

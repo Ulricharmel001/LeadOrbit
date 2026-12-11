@@ -195,3 +195,126 @@ class TenantThrottleAPITests(APITestCase):
             [type(throttle) for throttle in view.get_throttles()],
             [TenantRateThrottle],
         )
+from django.db import connection
+from django.http import HttpResponse
+from django.test import RequestFactory, TestCase, override_settings
+
+from leads.models import Lead
+from tenants.middleware import TenantMiddleware, _make_tenant_query_validator, _thread_locals
+from tenants.models import Organization
+
+
+class TenantQueryValidatorTests(TestCase):
+    def setUp(self):
+        self.org = Organization.objects.create(name='Validator Org')
+        Lead.objects.create(organization=self.org, email='seed@example.com')
+
+    def _wrap(self, path='/test/'):
+        return connection.execute_wrapper(_make_tenant_query_validator(path))
+
+    @override_settings(DEBUG=True)
+    def test_warns_on_unscoped_select(self):
+        with self.assertLogs('tenants.middleware', level='WARNING') as ctx:
+            with self._wrap():
+                list(Lead.objects.all())
+
+        self.assertTrue(
+            any('leads_lead' in msg and 'organization_id' in msg for msg in ctx.output),
+            msg=f"Expected tenant isolation warning. Got: {ctx.output}",
+        )
+
+    @override_settings(DEBUG=True)
+    def test_no_warning_for_scoped_select(self):
+        with self.assertNoLogs('tenants.middleware', level='WARNING'):
+            with self._wrap():
+                list(Lead.objects.filter(organization=self.org))
+
+    @override_settings(DEBUG=True)
+    def test_warning_includes_request_path(self):
+        path = '/api/v1/leads/'
+        with self.assertLogs('tenants.middleware', level='WARNING') as ctx:
+            with connection.execute_wrapper(_make_tenant_query_validator(path)):
+                list(Lead.objects.all())
+
+        self.assertTrue(any(path in msg for msg in ctx.output), msg=ctx.output)
+
+    @override_settings(DEBUG=True)
+    def test_ignores_insert_queries(self):
+        with self.assertNoLogs('tenants.middleware', level='WARNING'):
+            with self._wrap():
+                Lead.objects.create(organization=self.org, email='new@example.com')
+
+    @override_settings(DEBUG=True)
+    def test_warns_on_unscoped_update(self):
+        with self.assertLogs('tenants.middleware', level='WARNING') as ctx:
+            with self._wrap():
+                Lead.objects.filter(email='seed@example.com').update(email='changed@example.com')
+
+        self.assertTrue(any('leads_lead' in msg for msg in ctx.output), msg=ctx.output)
+
+    @override_settings(DEBUG=True)
+    def test_warns_on_unscoped_delete(self):
+        with self.assertLogs('tenants.middleware', level='WARNING') as ctx:
+            with self._wrap():
+                Lead.objects.filter(email='seed@example.com').delete()
+
+        self.assertTrue(any('leads_lead' in msg for msg in ctx.output), msg=ctx.output)
+
+
+class TenantMiddlewareWiringTests(TestCase):
+    def setUp(self):
+        self.factory = RequestFactory()
+        self.middleware = TenantMiddleware(get_response=lambda r: HttpResponse())
+
+    def tearDown(self):
+        validator = getattr(_thread_locals, 'tenant_query_validator', None)
+        if validator is not None:
+            try:
+                connection.execute_wrappers.remove(validator)
+            except ValueError:
+                pass
+            del _thread_locals.tenant_query_validator
+
+    @override_settings(DEBUG=False, TENANT_QUERY_VALIDATION_ENABLED=True)
+    def test_process_request_installs_validator_when_enabled(self):
+        request = self.factory.get('/api/v1/leads/')
+        count_before = len(connection.execute_wrappers)
+
+        self.middleware.process_request(request)
+        self.addCleanup(self.middleware.process_response, request, HttpResponse())
+
+        self.assertEqual(len(connection.execute_wrappers), count_before + 1)
+        self.assertIsNotNone(getattr(_thread_locals, 'tenant_query_validator', None))
+
+    @override_settings(DEBUG=False, TENANT_QUERY_VALIDATION_ENABLED=True)
+    def test_process_response_removes_validator(self):
+        request = self.factory.get('/api/v1/leads/')
+        count_before = len(connection.execute_wrappers)
+
+        self.middleware.process_request(request)
+        self.middleware.process_response(request, HttpResponse())
+
+        self.assertEqual(len(connection.execute_wrappers), count_before)
+        self.assertIsNone(getattr(_thread_locals, 'tenant_query_validator', None))
+
+    @override_settings(DEBUG=True, TENANT_QUERY_VALIDATION_ENABLED=False)
+    def test_disabled_flag_skips_validator_even_in_debug(self):
+        request = self.factory.get('/api/v1/leads/')
+        count_before = len(connection.execute_wrappers)
+
+        self.middleware.process_request(request)
+        self.addCleanup(self.middleware.process_response, request, HttpResponse())
+
+        self.assertEqual(len(connection.execute_wrappers), count_before)
+        self.assertIsNone(getattr(_thread_locals, 'tenant_query_validator', None))
+
+    @override_settings(DEBUG=False, TENANT_QUERY_VALIDATION_ENABLED=True)
+    def test_process_exception_removes_validator(self):
+        request = self.factory.get('/api/v1/leads/')
+        count_before = len(connection.execute_wrappers)
+
+        self.middleware.process_request(request)
+        self.middleware.process_exception(request, RuntimeError('boom'))
+
+        self.assertEqual(len(connection.execute_wrappers), count_before)
+        self.assertIsNone(getattr(_thread_locals, 'tenant_query_validator', None))
